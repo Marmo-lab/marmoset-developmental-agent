@@ -53,11 +53,13 @@ import csv
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Protocol, Sequence, Tuple
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
 from scipy import signal
+
+from marmoset_developmental_agent.preprocessing.filter_5khz import resample_audio
 
 SR = 48_000
 LENGTH_S = 60.0
@@ -230,28 +232,62 @@ def approved(backgrounds: Path) -> List[Dict]:
 
 
 def extract(backgrounds: Path) -> None:
+    """Each approved background as a mono 48 kHz FLAC: the 4-capsule mean, at the rate the detector works at.
+
+    The 2021 recordings are already 48 kHz and are copied block by block, as before. The November 2026
+    recordings are 96 kHz (same recorder, a different setting; ``raw_reader`` accepts both). Synthetic
+    recordings are written at ``SR`` and the planting maths (``_BP``, the onsets in samples) assume ``SR``, so a
+    96 kHz background must be brought to 48 kHz first, and it must be brought there the way the detector itself
+    would: the production stream resamples every block with ``filter_5khz.resample_audio`` (polyphase,
+    anti-aliased) before it looks at it. Using that same function means the synthetic file holds exactly the
+    48 kHz signal the detector would have computed from the raw 96 kHz file, so the background the detector
+    meets in the test is the background it meets in the colony.
+    """
     (backgrounds / "audio").mkdir(exist_ok=True)
     for c in approved(backgrounds):
         dest = backgrounds / "audio" / f"{c['recording_id']}.flac"
         if dest.exists():
             continue
         with sf.SoundFile(c["path"]) as f:
-            assert f.samplerate == SR, (c["path"], f.samplerate)
-            with sf.SoundFile(dest.with_suffix(".tmp.flac"), "w", SR, 1, subtype="PCM_24") as out:
-                for block in f.blocks(blocksize=60 * SR, dtype="float32", always_2d=True):
-                    out.write(block.mean(axis=1))
+            if f.samplerate == SR:
+                # Already at the detector's rate: stream the capsule mean in one-minute blocks (an hour of
+                # 4-channel audio would not fit comfortably in memory), exactly as for the 2021 backgrounds.
+                with sf.SoundFile(dest.with_suffix(".tmp.flac"), "w", SR, 1, subtype="PCM_24") as out:
+                    for block in f.blocks(blocksize=60 * SR, dtype="float32", always_2d=True):
+                        out.write(block.mean(axis=1))
+            else:
+                # Another rate (96 kHz in 2026). Take the capsule mean first, block by block, so only the mono
+                # signal is ever held whole (a 31 min file is ~0.7 GB of float32 at 96 kHz; the 4-channel
+                # original would be ~2.9 GB). The mean and the resampling are both linear, so their order does
+                # not change the result; the stream also averages the capsules before it resamples.
+                mono = np.concatenate([b.mean(axis=1) for b in f.blocks(blocksize=60 * f.samplerate,
+                                                                         dtype="float32", always_2d=True)])
+                # Resample the whole recording in one call rather than per block: polyphase filtering of
+                # separate blocks would leave a small edge transient at every block boundary, i.e. a faint
+                # click once a minute inside the background. One call has edges only at the file's two ends.
+                y = resample_audio(mono, f.samplerate, SR)
+                sf.write(dest.with_suffix(".tmp.flac"), y, SR, subtype="PCM_24")
         dest.with_suffix(".tmp.flac").rename(dest)
         print(f"{c['recording_id']}: extracted", flush=True)
 
 
 def make(donors_dir: Path, backgrounds: Path, out: Path, n: int, levels: Sequence[float], seed: int,
-         clean: bool = False, which: str = "all") -> None:
+         clean: bool = False, which: str = "all", bg_which: Optional[str] = None) -> None:
+    """``n`` recordings per level. ``which`` picks the donor half; ``bg_which`` the background half (default: the same).
+
+    The two halves were tied together because both donors and backgrounds were split between the detector's
+    training and its test. They can come apart: the November 2026 nights were never used for training any
+    detector (v3 was trained on 2021 material only), so a 2026 test set may use every approved 2026 night
+    (``bg_which="all"``) while it still takes only the test half of the donors (``which="test"``), which the
+    detector never heard. Splitting the few 2026 nights in half would only throw away background variety.
+    """
+    bg_which = bg_which or which
     donors, donor_audio = load_donors(donors_dir, clean)
     for t, ds in donors.items():
         keep = set(half([d["donor_id"] for d in ds], which))
         donors[t] = [d for d in ds if d["donor_id"] in keep]
     all_bgs = {p.stem: p for p in (backgrounds / "audio").glob("*.flac")}
-    bgs = [all_bgs[k] for k in half(list(all_bgs), which)]
+    bgs = [all_bgs[k] for k in half(list(all_bgs), bg_which)]
     assert bgs, f"no extracted background in {backgrounds / 'audio'}"
     (out / "audio").mkdir(parents=True, exist_ok=True)
     recs, events = [], []
@@ -266,7 +302,7 @@ def make(donors_dir: Path, backgrounds: Path, out: Path, n: int, levels: Sequenc
             scale = 0.99 / peak if peak > 0.99 else 1.0      # a uniform scale leaves every SNR as it is
             sf.write(out / "audio" / f"{rec_id}.flac", (y * scale).astype(np.float32), SR, subtype="PCM_24")
             recs.append({"rec_id": rec_id, "snr": snr, "snr_db": round(20 * np.log10(snr), 2), "background": bg_path.stem,
-                         "background_kind": "night", "half": which, "background_start_s": round(start / SR, 3), "n_calls": len(ev),
+                         "background_kind": "night", "half": which, "background_half": bg_which, "background_start_s": round(start / SR, 3), "n_calls": len(ev),
                          "scale": round(scale, 6), "seed": f"{seed},{li},{k}"})
             events += [asdict(e) | {"gain": round(e.gain * scale, 6)} for e in ev]
         print(f"SNR {snr:g}: {n} recordings", flush=True)
@@ -286,12 +322,15 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--half", choices=["all", "train", "test"], default="all",
                     help="build from one half of the donors and backgrounds (see Halves above)")
+    ap.add_argument("--bg-half", choices=["all", "train", "test"], default=None,
+                    help="the background half, when it differs from --half (e.g. never-trained-on 2026 nights: all)")
     ap.add_argument("--clean-donors", action="store_true", help="spectrally clean the donors (off by default)")
     a = ap.parse_args()
     if a.step == "extract":
         extract(a.paths[0])
     else:
-        make(*a.paths, n=a.n, levels=[float(s) for s in a.snr.split(",")], seed=a.seed, clean=a.clean_donors, which=a.half)
+        make(*a.paths, n=a.n, levels=[float(s) for s in a.snr.split(",")], seed=a.seed, clean=a.clean_donors,
+             which=a.half, bg_which=a.bg_half)
 
 
 if __name__ == "__main__":

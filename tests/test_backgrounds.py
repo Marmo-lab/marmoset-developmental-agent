@@ -48,6 +48,25 @@ def test_pool_takes_one_night_per_date_and_the_day_reference(run: Path) -> None:
                                                                   ("n3", "night")]
 
 
+def test_per_date_adds_night_files_without_changing_the_first_picks(tmp_path: Path) -> None:
+    # Metadata only: pool() reads files/*.json and never opens the audio.
+    (tmp_path / "files").mkdir()
+    rows = [(f"a{k}", f"2026-11-27T{h:02d}:00:00", 0) for k, h in enumerate((21, 22, 23))]
+    rows += [(f"b{k}", f"2026-11-28T{h:02d}:00:00", 0) for k, h in enumerate((0, 1, 2, 3))]
+    rows += [(f"d{k}", f"2026-11-27T{h:02d}:00:00", 5) for k, h in enumerate(range(9, 17))]
+    for rid, start, n in rows:
+        (tmp_path / "files" / f"{rid}.json").write_text(json.dumps(
+            {"recording_id": rid, "path": f"/x/{rid}.wav", "start_time": start, "duration_s": 1860.0, "n_calls": n}))
+    one = bg.pool(tmp_path)
+    three = bg.pool(tmp_path, per_date=3)
+    nights = lambda p: [(r["start_time"][:10], r["recording_id"]) for r in p if r["kind"] == "night"]  # noqa: E731
+    days = lambda p: [r["recording_id"] for r in p if r["kind"] == "day"]  # noqa: E731
+    assert len(nights(one)) == 2 and len(nights(three)) == 6           # 3 per date, both dates have >= 3 files
+    assert set(nights(one)) <= set(nights(three))                       # the per_date=1 picks are kept as they were
+    assert len(set(nights(three))) == 6                                 # no file twice
+    assert days(one) == days(three)                                     # the day reference pool is untouched
+
+
 def test_scan_and_select(run: Path) -> None:
     cfg = load_config().preprocessing
     out = run / "out"

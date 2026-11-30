@@ -20,3 +20,4 @@ result can be traced and rerun. None of them is on the production path. Cluster 
 | `confidence_review.py` | Do low-confidence and `short_low_conf` calls sound like calls? (a blind listening page; D2, D6) | `PARAMETER_CHECKS.md`; the flag became a marker only |
 | `cleaning_checks.py` | Synthetic vs real noise, how fast calls move in frequency, ridge leakage (C1-C4) | `PARAMETER_CHECKS.md` |
 | `ridge_listen.py` | Ridge resynthesis vs spectral cleaning, by ear (the examples page for Didi, the five-version settings page) | `PARAMETER_CHECKS.md`; ridges 9 dB / 20 ms chosen, spectral cleaning kept |
+| `synth_2021_vs_2026.py` | Does the November 2026 background (tonal lines and hiss above 8 kHz) cost the detector calls? The 2021 synthetic sweep rebuilt on 2026 nights, same calls and noises | `SYNTH_EVAL.md`; no: within one point at every ratio |

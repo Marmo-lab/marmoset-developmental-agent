@@ -93,6 +93,58 @@ def test_make_writes_audio_and_the_answer(tmp_path: Path, monkeypatch: pytest.Mo
     assert sf.info(tmp_path / "out" / "audio" / "snr1_0001.flac").duration == g.LENGTH_S
 
 
+def test_extract_brings_96k_to_48k_as_the_detector_does(tmp_path: Path) -> None:
+    # A 96 kHz 4-capsule night (the November 2026 format): a 3 kHz tone the detector should keep, and a 30 kHz
+    # tone above the 24 kHz Nyquist limit of the 48 kHz output, which must vanish rather than alias to 18 kHz.
+    sr96, dur = 96_000, 4.0
+    t = np.arange(int(dur * sr96)) / sr96
+    mono = 0.1 * np.sin(2 * np.pi * 3_000 * t) + 0.1 * np.sin(2 * np.pi * 30_000 * t)
+    x = np.stack([mono * k for k in (0.8, 0.9, 1.1, 1.2)], axis=1).astype(np.float32)   # capsule mean = mono
+    path = tmp_path / "night96.wav"
+    sf.write(path, x, sr96, subtype="FLOAT")
+    (tmp_path / "candidates.json").write_text(json.dumps({"candidates": [{"recording_id": "n96", "path": str(path)}]}))
+    (tmp_path / "bg_feedback.jsonl").write_text(json.dumps({"recording_id": "n96", "verdict": "approve"}))
+    g.extract(tmp_path)
+    y, sr = sf.read(tmp_path / "audio" / "n96.flac", dtype="float32")
+    assert sr == SR and len(y) == int(dur * SR)
+    expected = g.resample_audio(x.mean(axis=1), sr96, SR)
+    assert np.max(np.abs(y - expected)) < 1e-5                 # the detector's own resampler, up to 24-bit rounding
+    spec = np.abs(np.fft.rfft(y[SR:3 * SR] * np.hanning(2 * SR)))
+    f = np.fft.rfftfreq(2 * SR, 1 / SR)
+    # resample_poly's default Kaiser window (beta 5) attenuates the stopband by ~55-60 dB: the 30 kHz tone leaves
+    # an 18 kHz alias at about -57 dB, the same the detector's stream gets. Anything worse than -50 dB is a bug.
+    assert spec[np.argmin(np.abs(f - 18_000))] < 10 ** (-50 / 20) * spec[np.argmin(np.abs(f - 3_000))]
+
+
+def test_background_half_can_differ_from_the_donor_half(tmp_path: Path) -> None:
+    rng = np.random.default_rng(4)
+    donors, audio = _donors(rng)
+    (tmp_path / "donors" / "audio").mkdir(parents=True)
+    rows = []
+    for t, ds in donors.items():
+        for d in ds:
+            sf.write(tmp_path / "donors" / "audio" / f"{d['donor_id']}.flac", audio[d["donor_id"]], SR)
+            rows.append({"donor_id": d["donor_id"], "call_type": t, "onset_s": 0.0,
+                         "offset_s": len(audio[d["donor_id"]]) / SR})
+    with open(tmp_path / "donors" / "donors.tsv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]), delimiter="\t")
+        w.writeheader()
+        w.writerows(rows)
+    bgdir = tmp_path / "bg"
+    (bgdir / "audio").mkdir(parents=True)
+    names = [f"n{k}" for k in range(4)]
+    for name in names:
+        sf.write(bgdir / "audio" / f"{name}.flac", (0.01 * rng.standard_normal(62 * SR)).astype(np.float32), SR,
+                 subtype="PCM_24")
+    g.make(tmp_path / "donors", bgdir, tmp_path / "out", n=24, levels=[1.5], seed=0, which="test", bg_which="all")
+    recs = list(csv.DictReader(open(tmp_path / "out" / "recordings.tsv"), delimiter="\t"))
+    events = list(csv.DictReader(open(tmp_path / "out" / "events.tsv"), delimiter="\t"))
+    assert {r["half"] for r in recs} == {"test"} and {r["background_half"] for r in recs} == {"all"}
+    assert {r["background"] for r in recs} == set(names)        # every background, not just the test half
+    test_donors = {d for ds in donors.values() for d in g.half([x["donor_id"] for x in ds], "test")}
+    assert {e["donor_id"] for e in events} <= test_donors       # donors still from the test half only
+
+
 def test_approved_reads_the_last_verdict(tmp_path: Path) -> None:
     (tmp_path / "candidates.json").write_text(json.dumps({"candidates": [{"recording_id": "a"}, {"recording_id": "b"}]}))
     (tmp_path / "bg_feedback.jsonl").write_text("\n".join(json.dumps(d) for d in (

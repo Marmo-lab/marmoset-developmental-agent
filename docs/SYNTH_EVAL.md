@@ -203,3 +203,32 @@ the real distribution (each call at its nearest level): overlap recall 0.94 (flo
 0.75. So SNR 1.5 (+3.5 dB) sits near the colony's 20th-40th percentile: harder than typical, not extreme; and the
 real-mix overlap recall (0.90-0.94) is close to the 0.95 v2a reaches on the same hand labels. Bias: the labeller marks
 calls they hear, so quiet calls are under-represented. Short calls are quieter than long ones by about 7 dB.
+
+## The November 2026 background (2026-11-30)
+The 2026 recordings carry a background the 2021 ones do not: tonal lines (about 5.7, 8.3, 10.5, 13.4, 16 and 21 kHz)
+and hiss above 8 kHz, 7-14 dB above 2021 at night, acoustic and from in front of the recorder (most likely the room's
+ventilation). Does it cost the detector calls? The 2021 sweep (`v2sweep`, `v2sweep_noise`) was rebuilt on 2026 nights
+with nothing else changed.
+- **Backgrounds** (`backgrounds.py --per-date 4` over the gain-50 runs `v6_2026_gain50`, `_gain50b`, `_gain50c`, 22-29
+  Nov): 5 candidates with no detection at threshold 0.1, 4 distinct nights, all approved by the user on the
+  `/backgrounds` page. Four files a night are scanned because one per date (the 2021 rule, enough over ~140 dates) left 3
+  candidates from 2 nights. `extract` brings the 96 kHz files to 48 kHz with the detector's own `resample_audio`.
+- **Sets** `v2sweep_2026` and `v2sweep_2026_noise`: `generate.py make --n 300 --snr 1.5,...,1.0 --seed 3 --half test
+  --bg-half all`, then `plant_noise.py make` as for 2021. Every recording holds the same calls at the same times, and the
+  same colony noises, as its 2021 counterpart (checked: all 36,341 calls and 12,766 noises identical); only the
+  background differs. All 2026 nights are used (`--bg-half all`): no detector was trained on 2026 audio. The donors
+  stay the test half.
+- **Result** (v3, front end, any overlap, with noises; paired bootstrap over recordings,
+  `tools/explorations/synth_2021_vs_2026.py`, `figures/synth_2021_vs_2026_background.png`):
+
+| ratio | x1.0 | x1.1 | x1.2 | x1.3 | x1.4 | x1.5 |
+|---|---|---|---|---|---|---|
+| found, 2021 | 0.838 | 0.859 | 0.866 | 0.881 | 0.881 | 0.893 |
+| found, 2026 | 0.829 | 0.855 | 0.862 | 0.883 | 0.887 | 0.891 |
+| 2026 - 2021 [95%] | -0.009 [-0.019, +0.001] | -0.004 [-0.014, +0.005] | -0.004 [-0.013, +0.005] | +0.001 [-0.007, +0.010] | +0.006 [-0.002, +0.015] | -0.002 [-0.010, +0.006] |
+| false alarms / h, 2021 / 2026 | 3.4 / 5.2 | 3.8 / 5.4 | 3.2 / 4.6 | 4.0 / 5.6 | 2.6 / 4.2 | 2.8 / 3.6 |
+
+Precision (0.99-1.00) and accurate boundaries (0.57-0.62) are equal too; without the planted noises the picture is
+the same. So at a given call-to-background ratio the new noise does not hide calls; the only cost is 1-2 more false
+alarms an hour. What this does not answer: at a fixed ratio the louder 2026 background also means calls are planted
+louder, so it says nothing about calls that were faint in absolute terms (they are below a lower ratio in 2026).

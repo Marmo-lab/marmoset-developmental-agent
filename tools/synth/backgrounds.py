@@ -27,7 +27,7 @@ Writes under OUT: ``scan/<recording_id>.json`` and ``scan/<recording_id>_ltsa.np
 array task each share), ``candidates.json`` and ``png/<recording_id>.png`` (``select``).
 
 Usage (on the cluster, via tools/cluster/backgrounds.sbatch):
-    python tools/synth/backgrounds.py scan RUN OUT [--task-index I --n-tasks N]
+    python tools/synth/backgrounds.py scan RUN OUT [--task-index I --n-tasks N] [--per-date K]
     python tools/synth/backgrounds.py select RUN OUT [--n 10]
 """
 
@@ -58,8 +58,15 @@ LTSA_BAND_HZ = 250                               # the learned detector's band w
 BLOCK_S = 60
 
 
-def pool(run: Path, seed: int = 0) -> List[Dict]:
-    """The recordings to scan: one call-free night recording per date, and ``N_DAY`` day ones."""
+def pool(run: Path, seed: int = 0, per_date: int = 1) -> List[Dict]:
+    """The recordings to scan: ``per_date`` call-free night recordings per date, and ``N_DAY`` day ones.
+
+    ``per_date`` exists for short recording periods. The 2021 corpus has ~140 dates, so one random night file per
+    date was plenty: enough of them come out clean at the low threshold. November 2026 has 8 dates, and with one file
+    each, 5 of the 8 drew a file with a faint low-threshold detection, which leaves 3 candidates from 2 nights. A
+    2026 night holds ~14 files of 31 min, so scanning a few per date lets each night offer a clean file if it has
+    one. ``select`` still keeps at most one per date, so the candidates stay spread over the nights.
+    """
     files = sorted((json.loads(p.read_text()) for p in (run / "files").glob("*.json")), key=lambda f: f["recording_id"])
     rng = random.Random(seed)
     nights: Dict[str, List[Dict]] = {}
@@ -67,7 +74,15 @@ def pool(run: Path, seed: int = 0) -> List[Dict]:
         t = dt.datetime.fromisoformat(f["start_time"])
         if f["n_calls"] == 0 and t.hour in NIGHT_HOURS and f["duration_s"] >= MIN_DURATION_S:
             nights.setdefault(f["start_time"][:10], []).append(f)
-    out = [{**rng.choice(v), "kind": "night"} for _, v in sorted(nights.items())]
+    # The first pick per date is drawn exactly as before (same rng, same calls), so per_date=1 reproduces the
+    # 2021 pool file for file, and the day pool below, drawn from the same rng afterwards, is unchanged too.
+    firsts = {d: rng.choice(v) for d, v in sorted(nights.items())}
+    out = [{**f, "kind": "night"} for f in firsts.values()]
+    # Extra picks come from a separate rng, so they never shift the main rng's stream (and so the day pool).
+    extra = random.Random(seed + 1)
+    for d, v in sorted(nights.items()):
+        rest = [f for f in v if f["recording_id"] != firsts[d]["recording_id"]]
+        out += [{**f, "kind": "night"} for f in extra.sample(rest, min(per_date - 1, len(rest)))]
     days = [f for f in files if dt.datetime.fromisoformat(f["start_time"]).hour in DAY_HOURS and f["n_calls"] > 0]
     out += [{**f, "kind": "day"} for f in rng.sample(days, min(N_DAY, len(days)))]
     return out
@@ -136,12 +151,32 @@ def _ltsa_png(ltsa: np.ndarray, path: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig = plt.figure(figsize=(12, 2.4), dpi=80)
-    ax = fig.add_axes([0.035, 0.14, 0.96, 0.82])
-    ax.imshow(ltsa - np.median(ltsa, axis=1, keepdims=True), origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=20,
-              extent=[0, ltsa.shape[1] / 60, 0, ltsa.shape[0] * LTSA_BAND_HZ / 1000])
-    ax.set_yticks([0, 5, 10, 15, 20])
-    ax.tick_params(labelsize=7, colors="#555")
+    # Only 0-24 kHz: the bands run to the file's Nyquist (48 kHz for the 96 kHz 2026 files), but the detector
+    # works at 48 kHz and nothing above 24 kHz reaches it; drawing to 48 kHz left the upper half of the image empty.
+    ltsa = ltsa[: int(24_000 / LTSA_BAND_HZ)]
+    top_khz = ltsa.shape[0] * LTSA_BAND_HZ / 1000
+    extent = [0, ltsa.shape[1] / 60, 0, top_khz]
+    # Two panels with the same horizontal placement (x 0.035-0.995): backgrounds.html maps a click to time
+    # with exactly these fractions, so both panels act as the seek bar.
+    fig = plt.figure(figsize=(12, 5.2), dpi=100)
+    # Top: absolute level on one fixed scale for every candidate, so the steady background itself (tonal lines,
+    # hiss, switching blocks) is visible and nights can be compared. -120..-95 dB in this scan's units covers the
+    # 2026 floor (~-118) to the call band's background (-110..-114); calls (~-90) saturate, which is fine here.
+    ax = fig.add_axes([0.035, 0.55, 0.96, 0.40])
+    ax.imshow(ltsa, origin="lower", aspect="auto", cmap="magma", vmin=-120, vmax=-95, extent=extent)
+    ax.set_title("level (fixed scale, the same for every night)", loc="left", fontsize=8, color="#444")
+    ax.set_xticklabels([])
+    # Bottom: each band in dB above its own median over the hour: steady noise goes dark and anything transient
+    # stands out, whatever its band (the view used to vet the 2021 nights, then 0-20 dB). The scale is 0-12 dB:
+    # one-second cells average a short faint call down to a few dB, which 0-20 left nearly black.
+    ax2 = fig.add_axes([0.035, 0.07, 0.96, 0.40])
+    ax2.imshow(ltsa - np.median(ltsa, axis=1, keepdims=True), origin="lower", aspect="auto", cmap="magma", vmin=0,
+               vmax=12, extent=extent)
+    ax2.set_title("above each band's median (short events stand out)", loc="left", fontsize=8, color="#444")
+    for a in (ax, ax2):
+        a.set_yticks([0, 4, 8, 12, 16, 20, 24])
+        a.set_ylabel("kHz", fontsize=7, color="#555", labelpad=1)
+        a.tick_params(labelsize=7, colors="#555")
     fig.savefig(path, format="png")
     plt.close(fig)
 
@@ -154,6 +189,7 @@ def main() -> None:
     ap.add_argument("--task-index", type=int, default=int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)))
     ap.add_argument("--n-tasks", type=int, default=1)
     ap.add_argument("--n", type=int, default=10)
+    ap.add_argument("--per-date", type=int, default=1, help="night files scanned per date (see pool)")
     a = ap.parse_args()
     if a.step == "select":
         r = select(a.out, a.n)
@@ -164,7 +200,7 @@ def main() -> None:
         return
     cfg = load_config().preprocessing
     (a.out / "scan").mkdir(parents=True, exist_ok=True)
-    for rec in pool(a.run)[a.task_index::a.n_tasks]:
+    for rec in pool(a.run, per_date=a.per_date)[a.task_index::a.n_tasks]:
         dest = a.out / "scan" / f"{rec['recording_id']}.json"
         if dest.exists():
             continue
