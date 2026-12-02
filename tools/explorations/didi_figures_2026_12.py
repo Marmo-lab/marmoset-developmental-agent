@@ -413,6 +413,110 @@ def fig_cleaning(out: Path) -> None:
     plt.close(fig)
 
 
+RIDGE_OTHERS = {"ridge_6dB_20ms": "6 dB", "ridge_12dB_20ms": "12 dB", "ridge_9dB_10ms": "9 dB, tracks ≥ 10 ms",
+                "ridge_9dB_40ms": "9 dB, tracks ≥ 40 ms"}
+
+
+def fig_cleaning_overall(out: Path) -> None:
+    """The two cleanings over all 550 mixtures: the trade-off, every mixture paired, and by call loudness."""
+    rows = [json.loads(line) for line in open(ROOT / "analysis" / "param_checks" / "clean_eval_mixtures.jsonl")]
+    keys = list(rows[0]["settings"])
+    d = pd.DataFrame([{"donor": r["donor_id"], "snr": r["target_snr_db"],
+                       **{f"{m}|{k}": r["settings"][k][m] for k in keys for m in ("call_sdr", "noise_left")}}
+                      for r in rows])
+    rng = np.random.default_rng(0)
+    donors = d.donor.unique()
+    idx = {k: v.index.to_numpy() for k, v in d.groupby("donor")}
+    boot_rows = [np.concatenate([idx[k] for k in rng.choice(donors, len(donors))]) for _ in range(2000)]
+
+    def med_ci(col: str, sign: float = 1.0) -> tuple[float, float, float]:
+        """Median over all mixtures; 95% interval by resampling donors (a donor's 5 mixtures move together)."""
+        v = sign * d[col].to_numpy()
+        boots = [np.median(v[b]) for b in boot_rows]
+        return float(np.median(v)), *np.percentile(boots, [2.5, 97.5])
+
+    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(17, 5.8), gridspec_kw={"width_ratios": [1.05, 1.05, 0.9]})
+
+    # A. Trade-off: background removed (x) against call intact (y); top right is best on both.
+    for k, lab in RIDGE_OTHERS.items():
+        x, y = -d[f"noise_left|{k}"].median(), d[f"call_sdr|{k}"].median()
+        a1.scatter(x, y, s=36, facecolor="white", edgecolor=ORANGE, lw=1.4, zorder=2)
+        if k == "ridge_9dB_10ms":  # beside it the label would run into its neighbours: put it underneath
+            a1.text(x, y - 0.3, f"ridges {lab}", fontsize=8, color=MUTED, va="top", ha="center")
+        else:
+            a1.text(x + 0.25, y, f"ridges {lab}", fontsize=8, color=MUTED, va="center")
+    for k, lab, col in METHODS:
+        x, xlo, xhi = med_ci(f"noise_left|{k}", -1.0)
+        y, ylo, yhi = med_ci(f"call_sdr|{k}")
+        a1.errorbar(x, y, xerr=[[x - xlo], [xhi - x]], yerr=[[y - ylo], [yhi - y]], fmt="o", color=col, ms=10,
+                    mec="white", mew=1.5, capsize=0, lw=1.6, zorder=3)
+        if k == "spectral":
+            a1.text(x - 0.3, y + 0.5, lab, fontsize=9, color=INK, ha="right")
+        else:
+            a1.text(x - 0.3, y - 0.4, lab, fontsize=9, color=INK, ha="right", va="top")
+    a1.text(0.98, 0.98, "better on both ↗", transform=a1.transAxes, ha="right", va="top", fontsize=8.5, color=MUTED)
+    a1.set_xlim(9.5, 23.5)
+    a1.set_ylim(7, 16.5)
+    a1.set_xlabel("background removed under the call, dB  (higher = cleaner)")
+    a1.set_ylabel("call-to-damage ratio, dB  (higher = call more intact)")
+    a1.set_title("A. Median over all 550 mixtures", loc="left", fontsize=11)
+    style(a1, grid="both")
+
+    # B. Every mixture paired: how much better spectral does on each measure (positive = spectral better).
+    dx = (d["noise_left|ridge_9dB_20ms"] - d["noise_left|spectral"]).to_numpy()
+    dy = (d["call_sdr|spectral"] - d["call_sdr|ridge_9dB_20ms"]).to_numpy()
+    a2.axhline(0, color="#999999", lw=0.9)
+    a2.axvline(0, color="#999999", lw=0.9)
+    a2.scatter(np.clip(dx, -4, 9), np.clip(dy, -8, 20), s=12, color=BLUE, alpha=0.45, lw=0)
+    quads = [((dx > 0) & (dy > 0), 8.8, 19.5, "right", "top", "spectral better\non both"),
+             ((dx <= 0) & (dy <= 0), -3.8, -7.6, "left", "bottom", "ridges better\non both"),
+             ((dx > 0) & (dy <= 0), 8.8, -7.6, "right", "bottom", "spectral cleaner,\nridges keep the call better"),
+             ((dx <= 0) & (dy > 0), -3.8, 19.5, "left", "top", "ridges cleaner,\nspectral keeps the call better")]
+    for m, x, y, ha, va, lab in quads:
+        share = m.mean()
+        a2.text(x, y, f"{share:.1%}" if 0 < share < 0.01 else f"{share:.0%}", ha=ha, va=va, fontsize=10,
+                color=INK, fontweight="bold")
+        a2.text(x, y + (-1.4 if va == "top" else 1.4), lab, ha=ha, va=va, fontsize=8.5, color=INK)
+    a2.set_xlim(-4.2, 9.2)
+    a2.set_ylim(-8.4, 20.4)
+    a2.set_xlabel("spectral's advantage in background removed, dB  (> 0: spectral cleaner)")
+    a2.set_ylabel("spectral's advantage in call-to-damage ratio, dB\n(> 0: spectral keeps the call more intact)")
+    a2.set_title("B. Each of the 550 mixtures, the two cleanings paired", loc="left", fontsize=11)
+    style(a2, grid="both")
+
+    # C. By call loudness: the share of mixtures in which spectral does better, per measure.
+    levels = sorted(d.snr.unique())
+    call_share = [(d[d.snr == s]["call_sdr|spectral"] > d[d.snr == s]["call_sdr|ridge_9dB_20ms"]).mean() for s in levels]
+    noise_share = [(d[d.snr == s]["noise_left|spectral"] < d[d.snr == s]["noise_left|ridge_9dB_20ms"]).mean()
+                   for s in levels]
+    xs = np.arange(len(levels))
+    a3.axhline(0.5, color="#999999", lw=0.9, ls=":")
+    a3.text(len(levels) - 0.6, 0.52, "equal", fontsize=8, color=MUTED, ha="right")
+    a3.plot(xs, noise_share, color=INK, lw=2, marker="s", ms=7)
+    a3.plot(xs, call_share, color=INK, lw=2, ls="--", marker="o", ms=7, mfc="white")
+    a3.text(xs[0], noise_share[0] + 0.03, "less background left", fontsize=8.5, color=INK)
+    a3.text(xs[0], call_share[0] + 0.1, "call more intact", fontsize=8.5, color=INK)
+    a3.set_xticks(xs)
+    a3.set_xticklabels([f"p{p}\n{s:g} dB" for p, s in zip((10, 25, 50, 75, 90), levels)])
+    a3.set_ylim(0, 1.05)
+    a3.set_xlim(-0.4, len(levels) - 0.6)
+    a3.set_xlabel("call loudness: our colony's percentile, and call SNR")
+    a3.set_ylabel("share of mixtures in which spectral does better (0-1)")
+    a3.set_title("C. By call loudness, 110 mixtures per level", loc="left", fontsize=11)
+    style(a3)
+
+    fig.suptitle("Spectral subtraction (current) against ridge resynthesis (9 dB), on all 550 benchmark mixtures",
+                 x=0.01, ha="left", fontsize=12)
+    note(fig, "Each mixture: a donor call (11 types × 10 donors, Turesson et al. 2016) planted in real 2021 daytime colony "
+              "background at one of 5 loudness levels, our colony's 10th-90th percentiles. The call and the background "
+              "are known separately,\nso each cleaning is scored on both: how intact the call stays, and how much "
+              "background is left under it. A: bars are 95% intervals over donors; hollow points are the other ridge "
+              "settings tried. B: points beyond the axes are drawn at the edge.")
+    fig.tight_layout(rect=(0, 0.07, 1, 0.95))
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
 def main(out_dir: str) -> None:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -422,6 +526,7 @@ def main(out_dir: str) -> None:
     fig_weekday(out / "2026-12-02_calls_by_weekday.png")
     fig_size_1kd(out / "2026-12-02_data_size_vs_1kd.png")
     fig_cleaning(out / "2026-12-03_cleaning_by_call_type.png")
+    fig_cleaning_overall(out / "2026-12-03_cleaning_overall.png")
 
 
 if __name__ == "__main__":
