@@ -215,7 +215,8 @@ def extract_v6(run: Path, out: Path) -> None:
 # --------------------------------------------------------------------------------------------------------------- #
 # The page
 # --------------------------------------------------------------------------------------------------------------- #
-VERSIONS = [("orig", "Original"), ("spectral", "Spectral subtraction (current)"), ("ridge", "Ridge resynthesis")]
+# The examples page shows the chosen ridge setting (9 dB / 20 ms, user by ear 2026-11-24), as its text says.
+VERSIONS = [("orig", "Original"), ("spectral", "Spectral subtraction (current)"), ("ridge9", "Ridge resynthesis, 9 dB")]
 # ``compare`` (user, 2026-11-24): the two ridge settings that matter (docs: cleaning_checks C3 / C4), one step each way
 # from the current 6 dB / 20 ms: stricter peaks (less background kept) and shorter tracks (more of short calls kept).
 VERSIONS_COMPARE = VERSIONS[:2] + [("ridge", "Ridges 6 dB, 20 ms (previous)"), ("ridge9", "Ridges 9 dB, 20 ms (cleaner)"),
