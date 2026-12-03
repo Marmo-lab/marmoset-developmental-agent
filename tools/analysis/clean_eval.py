@@ -38,9 +38,25 @@ The donor carries its own recording noise (its clip floor, at least about 18 dB 
 that noise is part of S. A cleaning that removes it is scored as damaging the call, so ``call_sdr`` has a ceiling of
 roughly that floor; every setting meets the same ceiling, so the comparison holds.
 
+Spectral parameter sweep [ours, approved by the user 2026-12-03]. The spectral gain's two constants were set by ear
+in October (over-subtraction alpha = 3 against 2, floor beta = 0.01 against 0.03, on 8 calls) and never measured.
+``run --settings grid`` scores a grid of them on the same 550 mixtures (same donors, backgrounds, beams and gains,
+since every mixture is rebuilt from its own seed): alpha in ``GRID_ALPHAS`` (1, Boll's plain subtraction, up to 6, the
+top of the range quoted for Berouti et al. 1979) times beta in ``GRID_FLOORS`` (-50 to -20 dB), with the setting in use
+and the 9 dB ridges as references. Smoothing (``gain_median``, ``gain_smooth_frames``) is held fixed.
+``grid-report`` applies the rule fixed before the run:
+1. Donors are split in two halves per type (``donor_halves``): ``select`` and ``confirm``. Choosing on the same
+   mixtures one reports on would flatter the winner.
+2. Candidates: grid settings whose medians on the select half beat the setting in use on both measures (higher
+   call_sdr and lower noise_left).
+3. A candidate replaces the setting in use only if, on the confirm half, the median paired difference is in its
+   favour on both measures and both 95% intervals (donors resampled) exclude 0. It must then also pass a listening
+   check (musical noise, which neither measure sees). Otherwise the setting in use stays.
+
 Usage (cluster, array tasks split the mixtures):
-    python tools/analysis/clean_eval.py run RUN DONOR_DIR OUT
+    python tools/analysis/clean_eval.py run RUN DONOR_DIR OUT [--settings grid]
     python tools/analysis/clean_eval.py report OUT
+    python tools/analysis/clean_eval.py grid-report OUT
 """
 
 from __future__ import annotations
@@ -80,7 +96,9 @@ BAD_DONORS = {"seep_000", "trill_002", "trill_005", "trill_006", "trill_011", "t
               "trill_017", "trill_018", "trill_021", "trill_022", "trill_023", "trill_024", "trill_025"}
 # Settings: the spectral subtraction in use, and ridges at the user's choice (9 dB / 20 ms, 2026-11-24) with one step
 # each way on both parameters that C3 / C4 found to matter. LINK_HZ stays 500: C2 / C3 found it insensitive.
-Setting = Tuple[str, Optional[Tuple[float, float, float]]]
+# A setting is (kind, params). Ridges: (peak_db, link_hz, min_len_s). Spectral: None for CleaningConfig's own values,
+# or (over_subtraction, gain_floor) for a grid point; everything else in the spectral gain stays as configured.
+Setting = Tuple[str, Optional[Tuple[float, ...]]]
 SETTINGS: Dict[str, Setting] = {
     "spectral": ("spectral", None),
     "ridge_6dB_20ms": ("ridge", (6.0, 500.0, 0.020)),
@@ -90,6 +108,34 @@ SETTINGS: Dict[str, Setting] = {
     "ridge_9dB_40ms": ("ridge", (9.0, 500.0, 0.040)),
 }
 Interval = Tuple[float, float]
+
+# The spectral sweep (see the module docstring). [ours, approved 2026-12-03]
+# alpha: 1 is Boll's (1979) plain subtraction of the noise estimate; Berouti et al. (1979) over-subtract by a factor
+# that falls as the frame SNR rises, quoted as roughly 3-6 in noisy conditions, so 6 closes the range from above.
+# Half steps at the low end, where the gain changes fastest per unit of alpha (G = 1 - alpha*N/P at P near N).
+GRID_ALPHAS = (1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0)
+# beta is an amplitude gain on the complex STFT coefficient (G multiplies X), so 0.01 is -40 dB. -50 dB is below
+# what the October demo tried; -20 dB keeps a clearly audible residue. 0.03 (-30 dB) was the demo's first version.
+GRID_FLOORS = (0.003, 0.01, 0.03, 0.1)
+# The setting in use, as a grid name: the reference every candidate must beat.
+CURRENT = "spec_a3_f0.01"
+# Seed of the donor split into select / confirm halves. Fixed here, before any grid result exists.
+SPLIT_SEED = 2026_12_03
+
+
+def spec_name(alpha: float, floor: float) -> str:
+    """Grid setting name, e.g. ``spec_a3_f0.01``. ``%g`` keeps 1.5 as 1.5 and 3.0 as 3."""
+    return f"spec_a{alpha:g}_f{floor:g}"
+
+
+def grid_settings() -> Dict[str, Setting]:
+    """Every (alpha, beta) of the sweep, plus two references scored on the very same mixtures: ``spectral`` (the
+    configured values, which must equal ``CURRENT`` exactly: a check that the grid path is the production gain) and
+    the 9 dB ridges, so the sweep can be read against the alternative under discussion."""
+    out: Dict[str, Setting] = {spec_name(a, b): ("spectral", (a, b)) for a in GRID_ALPHAS for b in GRID_FLOORS}
+    out["spectral"] = SETTINGS["spectral"]
+    out["ridge_9dB_20ms"] = SETTINGS["ridge_9dB_20ms"]
+    return out
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -120,7 +166,10 @@ def cell_gain(Y: np.ndarray, f: np.ndarray, t: np.ndarray, call: Interval, calls
     if kind == "spectral":
         # clean_call's gain, step for step: subtraction with over-subtraction alpha and a floor, then the median
         # filter over (bins x frames) and the moving average over frames that suppress isolated surviving cells.
-        G = np.clip(1 - cfg.over_subtraction * noise[:, None] / (P + 1e-20), cfg.gain_floor, 1.0)
+        # A grid point replaces only alpha and the floor; the smoothing is the configured one, so the sweep moves
+        # exactly the two constants under test and nothing else.
+        alpha, floor = (cfg.over_subtraction, cfg.gain_floor) if params is None else params
+        G = np.clip(1 - alpha * noise[:, None] / (P + 1e-20), floor, 1.0)
         G = uniform_filter1d(median_filter(G, size=tuple(cfg.gain_median)), cfg.gain_smooth_frames, axis=1)
     else:
         peak_db, link_hz, min_len_s = params
@@ -248,7 +297,10 @@ def jobs(donor_dir: Path) -> List[Dict]:
     return out
 
 
-def run(run_dir: Path, donor_dir: Path, out: Path) -> None:
+def run(run_dir: Path, donor_dir: Path, out: Path, settings: Dict[str, Setting] = SETTINGS) -> None:
+    """Build every mixture of this array task and score ``settings`` on it. A mixture is rebuilt from its own seed
+    (background stretch, beam, donor, gain by bisection), so a second run with other settings scores the very same
+    mixtures as the first; ``grid-report`` checks that by comparing the ``spectral`` reference with the earlier run."""
     cfg = load_config().cleaning
     todo = jobs(donor_dir)
     k, n = int(os.environ.get("SLURM_ARRAY_TASK_ID", 0)), int(os.environ.get("SLURM_ARRAY_TASK_COUNT", 1))
@@ -274,7 +326,7 @@ def run(run_dir: Path, donor_dir: Path, out: Path) -> None:
         res = {"id": job["id"], "donor_id": job["donor_id"], "call_type": job["call_type"], "duration_s": round(dur, 3),
                "target_snr_db": job["target"], "snr_db": round(snr, 2), "gain": g, **where,
                "bg_db": round(10 * np.log10(bg_noise[(f >= 2000) & (f <= 20000)].sum() + 1e-20), 2),
-               "settings": metrics(g * s, b, call, cfg)}
+               "settings": metrics(g * s, b, call, cfg, settings)}
         dst.write_text(json.dumps(res))
         print(job["id"], f"snr {snr:.1f}", flush=True)
 
@@ -320,6 +372,94 @@ def report(out: Path) -> None:
     _figure(rows, names, out / "clean_eval.png")
 
 
+def donor_halves(rows: Sequence[Dict]) -> Dict[str, str]:
+    """``donor_id -> "select" | "confirm"``: per call type, the donors in a fixed shuffle (``SPLIT_SEED`` and the
+    type's index), the first half ``select``. Per type, so both halves hold every type and the choice of a setting
+    cannot lean on types that sit in one half only. By donor, not by mixture: a donor's 5 mixtures (one per SNR) share
+    the call, so splitting them would let the confirm half see calls the select half chose on."""
+    by_type: Dict[str, List[str]] = {}
+    for r in rows:
+        by_type.setdefault(r["call_type"], [])
+        if r["donor_id"] not in by_type[r["call_type"]]:
+            by_type[r["call_type"]].append(r["donor_id"])
+    out: Dict[str, str] = {}
+    for ti, typ in enumerate(sorted(by_type)):
+        donors = sorted(by_type[typ])
+        order = np.random.default_rng([SPLIT_SEED, ti]).permutation(len(donors))
+        for rank, i in enumerate(order):
+            out[donors[i]] = "select" if rank < len(donors) // 2 else "confirm"
+    return out
+
+
+def paired_ci(rows: Sequence[Dict], diff: str, a: str, b: str, n_boot: int = 2000) -> Tuple[float, float, float]:
+    """Median over mixtures of the paired difference that favours ``a`` over ``b`` (positive = ``a`` better), with a
+    95% interval by resampling donors.
+
+    call_sdr: a - b (higher is better). noise_left: b - a (lower is better, so the sign is flipped to keep "positive =
+    better" for both). Donors, not mixtures, are resampled: a donor's mixtures share the call and move together."""
+    sign = 1.0 if diff == "call_sdr" else -1.0
+    by_donor: Dict[str, List[float]] = {}
+    for r in rows:
+        d = sign * (r["settings"][a][diff] - r["settings"][b][diff])
+        by_donor.setdefault(r["donor_id"], []).append(d)
+    donors = sorted(by_donor)
+    allv = np.concatenate([by_donor[k] for k in donors])
+    rng = np.random.default_rng(SPLIT_SEED)
+    boots = [np.median(np.concatenate([by_donor[donors[i]] for i in rng.integers(len(donors), size=len(donors))]))
+             for _ in range(n_boot)]
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return float(np.median(allv)), float(lo), float(hi)
+
+
+def grid_report(out: Path) -> None:
+    """Apply the pre-registered rule (module docstring) to a ``run --settings grid`` output; write ``grid_summary.json``
+    (every setting's medians on all / select / confirm mixtures, the candidates and their confirm-half test)."""
+    rows = [json.loads(p.read_text()) for p in sorted((out / "mixtures").glob("*.json"))]
+    names = [n for n in rows[0]["settings"] if n.startswith("spec_a")]
+    # The grid path must reproduce the production gain: CURRENT and "spectral" are computed by different branches
+    # (explicit params vs. the config's) and must agree on every mixture to the stored precision.
+    gap = max(abs(r["settings"][CURRENT][k] - r["settings"]["spectral"][k]) for r in rows for k in ("call_sdr", "noise_left"))
+    print(f"{len(rows)} mixtures; {CURRENT} vs spectral (config): max difference {gap:.4f} dB (must be 0)")
+    halves = donor_halves(rows)
+    part = {"all": rows, "select": [r for r in rows if halves[r["donor_id"]] == "select"],
+            "confirm": [r for r in rows if halves[r["donor_id"]] == "confirm"]}
+    keys = ("call_sdr", "noise_left", "call_kept")
+
+    def med(sub: List[Dict], nm: str) -> Dict[str, float]:
+        return {k: round(float(np.median([r["settings"][nm][k] for r in sub])), 3) for k in keys}
+
+    summary: Dict = {"reference": CURRENT, "n": {k: len(v) for k, v in part.items()}, "settings": {}}
+    for nm in names + ["ridge_9dB_20ms"]:
+        summary["settings"][nm] = {"medians": {k: med(v, nm) for k, v in part.items()}}
+        if nm.startswith("spec_a"):
+            # Back from the name to the numbers, for the figure: "spec_a1.5_f0.003" -> (1.5, 0.003).
+            alpha, floor = nm[len("spec_a"):].split("_f")
+            summary["settings"][nm].update({"alpha": float(alpha), "floor": float(floor)})
+    ref = summary["settings"][CURRENT]["medians"]["select"]
+    print(f"\nselect half ({len(part['select'])} mixtures), medians (dB): call_sdr  noise_left")
+    for nm in names:
+        m = summary["settings"][nm]["medians"]["select"]
+        flag = " <- current" if nm == CURRENT else ""
+        print(f"  {nm:18s} {m['call_sdr']:8.2f} {m['noise_left']:10.2f}{flag}")
+    # Step 2: strictly better on both select-half medians.
+    cands = [nm for nm in names if nm != CURRENT and summary["settings"][nm]["medians"]["select"]["call_sdr"] > ref["call_sdr"]
+             and summary["settings"][nm]["medians"]["select"]["noise_left"] < ref["noise_left"]]
+    summary["candidates"] = {}
+    print(f"\ncandidates (beat {CURRENT} on both select-half medians): {cands or 'none'}")
+    # Step 3: the confirm half, paired against the current setting, intervals over donors.
+    for nm in cands:
+        sdr = paired_ci(part["confirm"], "call_sdr", nm, CURRENT)
+        left = paired_ci(part["confirm"], "noise_left", nm, CURRENT)
+        passes = sdr[1] > 0 and left[1] > 0
+        summary["candidates"][nm] = {"call_sdr_gain": sdr, "noise_removed_gain": left, "passes": passes}
+        print(f"  {nm:18s} confirm: call_sdr {sdr[0]:+.2f} [{sdr[1]:+.2f}, {sdr[2]:+.2f}]  "
+              f"noise {left[0]:+.2f} [{left[1]:+.2f}, {left[2]:+.2f}]  -> {'PASSES (listen next)' if passes else 'fails'}")
+    if not any(c["passes"] for c in summary["candidates"].values()):
+        print(f"\nno candidate passes: {CURRENT} stays")
+    (out / "grid_summary.json").write_text(json.dumps(summary, indent=1))
+    print("summary", out / "grid_summary.json")
+
+
 def _figure(rows: List[Dict], names: List[str], path: Path) -> None:
     import matplotlib
     matplotlib.use("Agg")
@@ -351,11 +491,17 @@ def main() -> None:
     r.add_argument("run", type=Path)
     r.add_argument("donors", type=Path)
     r.add_argument("out", type=Path)
+    r.add_argument("--settings", choices=["default", "grid"], default="default",
+                   help="default: spectral + the ridge settings (2026-11-24); grid: the spectral sweep + references")
     p = sub.add_parser("report")
     p.add_argument("out", type=Path)
+    g = sub.add_parser("grid-report")
+    g.add_argument("out", type=Path)
     a = ap.parse_args()
     if a.cmd == "run":
-        run(a.run, a.donors, a.out)
+        run(a.run, a.donors, a.out, grid_settings() if a.settings == "grid" else SETTINGS)
+    elif a.cmd == "grid-report":
+        grid_report(a.out)
     else:
         report(a.out)
 

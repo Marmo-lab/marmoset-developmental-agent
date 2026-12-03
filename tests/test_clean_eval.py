@@ -70,3 +70,38 @@ def test_scale_to_hits_target():
         g, snr = ce.scale_to(s, b, CALL, target, cfg)
         assert abs(snr - target) <= 0.25
         assert g > 0
+
+
+def test_grid_point_at_config_values_is_the_production_gain():
+    """The sweep's CURRENT point (explicit alpha, floor) must be the configured spectral gain, cell for cell."""
+    cfg = CleaningConfig()
+    s, b = _pair(4)
+    f, t, Y = ce.front(s + b, cfg)
+    H_cfg = ce.cell_gain(Y, f, t, CALL, [CALL], cfg, ("spectral", None))
+    H_grid = ce.cell_gain(Y, f, t, CALL, [CALL], cfg, ce.grid_settings()[ce.CURRENT])
+    assert (cfg.over_subtraction, cfg.gain_floor) == (3.0, 0.01)
+    assert np.array_equal(H_cfg, H_grid)
+
+
+def test_more_subtraction_leaves_less_noise():
+    """Raising alpha lowers G in every cell and raising the floor raises it (the median filter and the moving average
+    keep that order), so the noise left must fall with alpha and rise with the floor."""
+    cfg = CleaningConfig()
+    s, b = _pair(5)
+    grid = {ce.spec_name(a, fl): ("spectral", (a, fl)) for a in (1.0, 3.0, 6.0) for fl in (0.003, 0.1)}
+    m = ce.metrics(s, b, CALL, cfg, grid)
+    for fl in (0.003, 0.1):
+        left = [m[ce.spec_name(a, fl)]["noise_left"] for a in (1.0, 3.0, 6.0)]
+        assert left[0] >= left[1] >= left[2]
+    for a in (1.0, 3.0, 6.0):
+        assert m[ce.spec_name(a, 0.003)]["noise_left"] <= m[ce.spec_name(a, 0.1)]["noise_left"]
+
+
+def test_donor_halves_split_every_type():
+    rows = [{"call_type": typ, "donor_id": f"{typ}_{i:03d}"} for typ in ("phee_2", "tsik") for i in range(10)
+            for _ in range(5)]
+    h = ce.donor_halves(rows)
+    for typ in ("phee_2", "tsik"):
+        sides = [h[f"{typ}_{i:03d}"] for i in range(10)]
+        assert sides.count("select") == 5 and sides.count("confirm") == 5
+    assert h == ce.donor_halves(list(reversed(rows)))      # independent of row order: fixed before any result
