@@ -34,6 +34,7 @@ Usage:
     python tools/explorations/ridge_listen.py extract-demo OUT       # local: the 8 October demo calls
     python tools/explorations/ridge_listen.py build OUT              # anywhere: clean both ways, write OUT/index.html
     python tools/explorations/ridge_listen.py compare BLOCKS OUT     # anywhere: five versions (VERSIONS_COMPARE)
+    python tools/explorations/ridge_listen.py levels BLOCKS OUT      # anywhere: ridges at 6 / 9 / 12 dB (VERSIONS_LEVELS)
 """
 
 from __future__ import annotations
@@ -221,26 +222,35 @@ VERSIONS = [("orig", "Original"), ("spectral", "Spectral subtraction (current)")
 # from the current 6 dB / 20 ms: stricter peaks (less background kept) and shorter tracks (more of short calls kept).
 VERSIONS_COMPARE = VERSIONS[:2] + [("ridge", "Ridges 6 dB, 20 ms (previous)"), ("ridge9", "Ridges 9 dB, 20 ms (cleaner)"),
                                    ("ridge10ms", "Ridges 6 dB, 10 ms (short calls)")]
-RIDGE_SETTINGS = {"ridge": (6.0, MIN_LEN_S), "ridge9": (9.0, MIN_LEN_S), "ridge10ms": (6.0, 0.010)}
+# ``levels`` (user, 2026-12-03): a page for Didi with the ridge peak threshold at 6, 9 and 12 dB, nothing to mark.
+VERSIONS_LEVELS = VERSIONS[:2] + [("ridge", "Ridges, 6 dB"), ("ridge9", "Ridges, 9 dB (chosen)"),
+                                  ("ridge12", "Ridges, 12 dB")]
+RIDGE_SETTINGS = {"ridge": (6.0, MIN_LEN_S), "ridge9": (9.0, MIN_LEN_S), "ridge12": (12.0, MIN_LEN_S),
+                  "ridge10ms": (6.0, 0.010)}
 
 
-def _png(path: Path, x: np.ndarray, vmin: float, vmax: float) -> None:
+def _png(path: Path, x: np.ndarray, vmin: float, vmax: float, big: bool = False) -> None:
+    """Spectrogram image. ``big`` (the levels page): larger and sharper, with labelled axes, for showing to others."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     f, t, Z = signal.stft(x, SR, nperseg=1024, noverlap=1024 - 240)
-    fig, ax = plt.subplots(figsize=(3.4, 1.8), dpi=110)
+    fig, ax = plt.subplots(figsize=(6.4, 3.2) if big else (3.4, 1.8), dpi=150 if big else 110)
     ax.pcolormesh(t, f / 1000, 20 * np.log10(np.abs(Z) + 1e-9), vmin=vmin, vmax=vmax, cmap="magma", shading="auto")
     ax.set_ylim(1, 22)
-    ax.tick_params(labelsize=6)
+    ax.tick_params(labelsize=8 if big else 6)
+    if big:
+        ax.set_xlabel("time (s)", fontsize=9)
+        ax.set_ylabel("frequency (kHz)", fontsize=9)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
 
 
-def build(out: Path, blocks: Path | None = None, compare: bool = False) -> None:
+def build(out: Path, blocks: Path | None = None, compare: bool = False, levels: bool = False) -> None:
     cfg = load_config().cleaning
     (out / "a").mkdir(parents=True, exist_ok=True)
-    versions = VERSIONS_COMPARE if compare else VERSIONS
+    versions = VERSIONS_LEVELS if levels else VERSIONS_COMPARE if compare else VERSIONS
+    page = PAGE_LEVELS if levels else PAGE_COMPARE if compare else PAGE
     cards, group = [], None
     for p in sorted((blocks or out / "blocks").glob("*.npz")):
         d = np.load(p)
@@ -259,15 +269,16 @@ def build(out: Path, blocks: Path | None = None, compare: bool = False) -> None:
         for key, label in versions:
             y = (ver[key] / peak * 0.9).astype(np.float32)        # one gain for the three, so loudness compares
             sf.write(out / "a" / f"{p.stem}_{key}.flac", y, SR, subtype="PCM_16")   # FLAC: half the size, plays in every browser
-            _png(out / "a" / f"{p.stem}_{key}.png", ver[key], vmin, vmax)
-            cols.append(f'<div class="ex"><b>{label}</b><img src="a/{p.stem}_{key}.png" alt="">'
+            _png(out / "a" / f"{p.stem}_{key}.png", ver[key], vmin, vmax, big=levels)
+            # A click on the image opens it alone at full size (no script needed).
+            cols.append(f'<div class="ex"><b>{label}</b><a href="a/{p.stem}_{key}.png" target="_blank">'
+                        f'<img src="a/{p.stem}_{key}.png" alt="{html.escape(label)} spectrogram"></a>'
                         f'<audio controls preload="none" src="a/{p.stem}_{key}.flac"></audio></div>')
         if meta.get("group") != group:
             group = meta.get("group")
             cards.append(f'<h2>{html.escape(group.capitalize() if group else "")}</h2>')
         cards.append(f'<h3>{html.escape(meta["name"])} <small>{html.escape(meta["source"])}</small></h3><div class="row">{"".join(cols)}</div>')
-    (out / "index.html").write_text((PAGE_COMPARE if compare else PAGE).replace("__CARDS__", "\n".join(cards)),
-                                    encoding="utf-8")
+    (out / "index.html").write_text(page.replace("__CARDS__", "\n".join(cards)), encoding="utf-8")
     print(out / "index.html", sum(c.startswith("<h3") for c in cards), "calls")
 
 
@@ -313,9 +324,36 @@ __CARDS__
 </body></html>"""
 
 
+PAGE_LEVELS = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ridge thresholds</title>
+<style>body{font-family:system-ui,sans-serif;margin:16px auto;max-width:1700px;padding:0 16px;color:#222;background:#fff;line-height:1.45}
+.row{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,500px),1fr));gap:14px}
+.ex{font-size:14px;display:flex;flex-direction:column;gap:4px}
+img,audio{width:100%}h2{margin:34px 0 4px;border-bottom:1px solid #ddd;padding-bottom:4px}h3{margin:18px 0 6px;font-size:15px}
+small{color:#777;font-weight:normal}ul{padding-left:20px}.intro{max-width:900px}</style></head><body>
+<div class="intro"><h1>Ridge resynthesis at three peak thresholds</h1>
+<p>Marmoset calls from our colony recordings, each in five versions:</p>
+<ul><li><b>Original</b>: the call on the loudest of eight virtual beams of the four-capsule recorder, high-passed at 1 kHz.</li>
+<li><b>Spectral subtraction</b> (the cleaning in use): every time-frequency cell is kept with a soft gain
+G = max(1 &minus; 3N/P, 0.01), where P is the cell's power and N the noise level at its frequency.</li>
+<li><b>Ridges at 6, 9 and 12 dB</b>: in each 5 ms frame, the spectral peaks that stand at least this far above N are
+linked over time into ridges (the fundamental and its harmonics; tracks shorter than 20 ms are dropped). Only the
+complex STFT coefficients within &plusmn;2 bins of a ridge are kept, and the waveform is rebuilt by inverse STFT. A
+higher threshold keeps fewer, stronger peaks: less background, but more of the call's faint parts lost.</li></ul>
+<p>Measured on 550 test mixtures of a known call in real colony background (medians): background left under the call
+&minus;11.0 / &minus;17.6 / &minus;20.8 dB, call-to-damage ratio 11.4 / 10.5 / 10.0 dB, at 6 / 9 / 12 dB. Spectral
+subtraction: &minus;20.7 dB and 14.5 dB. 9 dB was the best ridge setting by ear.</p>
+<p>All five versions share the same STFT (21 ms Hann window, 5 ms hop), noise estimate and click suppression, keep the
+recorded phase, and are played at the same gain and drawn on the same colour scale, with 0.25 s before and after the
+call. Click a spectrogram to open it at full size. The first group are hand-labelled clips; the others are calls the detector found in the 2021 recordings, six per
+combination of length (short / medium / long, by tercile) and tonality (tonal / broadband).</p></div>
+__CARDS__
+</body></html>"""
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["extract-v6", "extract-demo", "build", "compare"])
+    ap.add_argument("step", choices=["extract-v6", "extract-demo", "build", "compare", "levels"])
     ap.add_argument("a", type=Path)
     ap.add_argument("b", type=Path, nargs="?")
     x = ap.parse_args()
@@ -325,6 +363,8 @@ def main() -> None:
         extract_demo(x.a)
     elif x.step == "compare":                      # compare BLOCKS OUT: the five-version page for choosing a setting
         build(x.b, blocks=x.a, compare=True)
+    elif x.step == "levels":                       # levels BLOCKS OUT: 6 / 9 / 12 dB ridges, read-only, for Didi
+        build(x.b, blocks=x.a, levels=True)
     else:
         build(x.a)
 
