@@ -55,3 +55,6 @@ analysis/synth_eval/v2test/detections_v2b/
 analysis/synth_eval/*/audible.tsv
 models/call_detector_v2.pt
 models/call_detector_v2b.pt
+
+# Talk material (slides, briefing notes): local only
+presentation/
