@@ -33,7 +33,9 @@ import soundfile as sf  # noqa: E402
 from scipy import signal  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from import_audacity import normalise, read_audacity  # noqa: E402
+from tools.analysis.audio_view import wave_above  # noqa: E402
 
 COLOURS = {"c": "lime", "?": "yellow", "n": "red"}
 DET_COLOURS = ("deepskyblue", "white")
@@ -43,7 +45,7 @@ def render(root: Path, cid: str, dets: Optional[Dict[str, List[List[float]]]] = 
     x, sr = sf.read(root / "clips" / f"{cid}.wav", dtype="float32")
     labels, _, _ = normalise(read_audacity(root / "labels" / f"{cid}.txt"))
     rows = int(np.ceil(len(x) / sr / 10))
-    fig, axes = plt.subplots(rows, 1, figsize=(16, 2.5 * rows))
+    fig, axes = plt.subplots(rows, 1, figsize=(16, 3.4 * rows))
     for r, ax in enumerate(np.atleast_1d(axes)):
         seg = x[r * 10 * sr:(r + 1) * 10 * sr]
         f, t, z = signal.stft(seg, fs=sr, nperseg=1024, noverlap=768)
@@ -62,9 +64,15 @@ def render(root: Path, cid: str, dets: Optional[Dict[str, List[List[float]]]] = 
             for s, e in iv:
                 if e > 10 * r and s < 10 * r + 10:
                     ax.axvspan(s, e, ymin=lo, ymax=lo + 0.06, color=DET_COLOURS[k], alpha=0.9)
+        # Waveform on top (one scale for the whole clip, so rows compare), labels shaded in their colours.
+        ax_w = wave_above(ax, seg, sr, t0=10 * r, wave_ylim=float(np.max(np.abs(x - np.mean(x)))) or None,
+                          wave_label="waveform" if r == 0 else "")
+        for s, e, lab in labels:
+            if e > 10 * r and s < 10 * r + 10:
+                ax_w.axvspan(s, e, color=COLOURS[lab], alpha=0.25, lw=0)
     legend = "".join(f", {DET_COLOURS[k]} = {n}" for k, n in enumerate(dets or {}))
     fig.suptitle(f"{cid}: {len(labels)} labels (green c, yellow ?, red n){legend}", fontsize=12)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
     out = root / "review" / (f"{cid}__det.png" if dets else f"{cid}.png")
     out.parent.mkdir(exist_ok=True)
     fig.savefig(out, dpi=80); plt.close(fig)

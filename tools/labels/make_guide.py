@@ -31,6 +31,7 @@ import soundfile as sf  # noqa: E402
 from scipy import signal  # noqa: E402
 
 from marmoset_developmental_agent.io.channels import ambisonic_beams, band_energy  # noqa: E402
+from tools.analysis.audio_view import wave_above  # noqa: E402
 
 # (row, source, start_s, end_s, title). source "raw" = 210503_001, else a clip file name.
 PANELS: List[Tuple[int, str, float, float, str]] = [
@@ -68,7 +69,7 @@ def main() -> None:
     ap.add_argument("-o", "--out", required=True)
     a = ap.parse_args()
 
-    fig, axes = plt.subplots(3, 4, figsize=(17, 11))
+    fig, axes = plt.subplots(3, 4, figsize=(17, 14))
     col = {0: 0, 1: 0, 2: 0}
     for row, src, s, e, title in PANELS:
         ax = axes[row][col[row]]
@@ -82,6 +83,7 @@ def main() -> None:
         ax.set_title(title, fontsize=9, color={0: "darkgreen", 1: "darkred", 2: "darkorange"}[row])
         ax.set_xlabel("seconds", fontsize=8); ax.set_ylabel("kHz", fontsize=8)
         ax.tick_params(labelsize=7)
+        wave_above(ax, x, sr, wave_label="")
     for row, label in enumerate(["CALLS -> label `c`", "NOT CALLS -> don't label (optional `n`)",
                                  "TRICKY CASES"]):
         axes[row][0].annotate(label, xy=(-0.32, 0.5), xycoords="axes fraction", rotation=90,

@@ -56,6 +56,7 @@ from marmoset_developmental_agent.config.agent_config import CleaningConfig, loa
 from marmoset_developmental_agent.io.channels import ambisonic_beams, band_energy
 from marmoset_developmental_agent.preprocessing import clean_calls as cc
 from marmoset_developmental_agent.preprocessing.filter_5khz import resample_audio
+from tools.analysis.audio_view import wave_above
 
 SR = 48_000
 BLOCK_S = 10.0            # audio kept on each side of a call: covers the cleaning's wide noise context
@@ -229,19 +230,21 @@ RIDGE_SETTINGS = {"ridge": (6.0, MIN_LEN_S), "ridge9": (9.0, MIN_LEN_S), "ridge1
                   "ridge10ms": (6.0, 0.010)}
 
 
-def _png(path: Path, x: np.ndarray, vmin: float, vmax: float, big: bool = False) -> None:
-    """Spectrogram image. ``big`` (the levels page): larger and sharper, with labelled axes, for showing to others."""
+def _png(path: Path, x: np.ndarray, vmin: float, vmax: float, big: bool = False, wave_peak: float = 0.0) -> None:
+    """Waveform over spectrogram. ``big`` (the levels page): larger and sharper, with labelled axes, for showing to
+    others. ``wave_peak``: one waveform scale for every version of a call, so cleaning shows as a thinner trace."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     f, t, Z = signal.stft(x, SR, nperseg=1024, noverlap=1024 - 240)
-    fig, ax = plt.subplots(figsize=(6.4, 3.2) if big else (3.4, 1.8), dpi=150 if big else 110)
+    fig, ax = plt.subplots(figsize=(6.4, 4.4) if big else (3.4, 2.5), dpi=150 if big else 110)
     ax.pcolormesh(t, f / 1000, 20 * np.log10(np.abs(Z) + 1e-9), vmin=vmin, vmax=vmax, cmap="magma", shading="auto")
     ax.set_ylim(1, 22)
     ax.tick_params(labelsize=8 if big else 6)
     if big:
         ax.set_xlabel("time (s)", fontsize=9)
         ax.set_ylabel("frequency (kHz)", fontsize=9)
+    wave_above(ax, x, SR, wave_label="", wave_ylim=wave_peak or None)
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
 
@@ -269,7 +272,7 @@ def build(out: Path, blocks: Path | None = None, compare: bool = False, levels: 
         for key, label in versions:
             y = (ver[key] / peak * 0.9).astype(np.float32)        # one gain for the three, so loudness compares
             sf.write(out / "a" / f"{p.stem}_{key}.flac", y, SR, subtype="PCM_16")   # FLAC: half the size, plays in every browser
-            _png(out / "a" / f"{p.stem}_{key}.png", ver[key], vmin, vmax, big=levels)
+            _png(out / "a" / f"{p.stem}_{key}.png", ver[key], vmin, vmax, big=levels, wave_peak=peak)
             # A click on the image opens it alone at full size (no script needed).
             cols.append(f'<div class="ex"><b>{label}</b><a href="a/{p.stem}_{key}.png" target="_blank">'
                         f'<img src="a/{p.stem}_{key}.png" alt="{html.escape(label)} spectrogram"></a>'

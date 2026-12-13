@@ -137,17 +137,43 @@ def select(out: Path, n: int) -> Dict:
     (out / "png").mkdir(exist_ok=True)
     for r in rows:
         if r["selected"]:
-            _ltsa_png(np.load(out / "scan" / f"{r['recording_id']}_ltsa.npy").astype(np.float32), out / "png" / f"{r['recording_id']}.png")
+            _ltsa_png(np.load(out / "scan" / f"{r['recording_id']}_ltsa.npy").astype(np.float32), out / "png" / f"{r['recording_id']}.png",
+                      _wave_envelope(r["path"]))
     result = {"day_ref_db": round(ref, 1), "n_day": len(day), "low_threshold": LOW_THRESHOLD, "band_hz": BAND_HZ,
               "candidates": rows}
     (out / "candidates.json").write_text(json.dumps(result))
     return result
 
 
-def _ltsa_png(ltsa: np.ndarray, path: Path) -> None:
+def _wave_envelope(path: str) -> np.ndarray:
+    """(2, seconds): the min and max of the capsule mean in each second, after the detector's 1 kHz high-pass.
+
+    The waveform drawn above the long-term spectrum (user, 2026-12-13: a waveform above every spectrogram). An hour
+    is too long to draw sample by sample, so each second becomes one min/max bar. The high-pass is the detector's
+    own (5th order, 1 kHz), run causally across blocks with its state carried over, so block edges leave no step;
+    without it the loud room rumble below 1 kHz would fill the trace and hide everything else.
+    """
+    src = FileSource(path)
+    sr = src.sample_rate
+    sos = signal.butter(5, 1_000, btype="highpass", fs=sr, output="sos")
+    zi = np.zeros((sos.shape[0], 2))
+    lo, hi = [], []
+    for s0 in range(0, src.frames, BLOCK_S * sr):
+        x = src.read(s0, BLOCK_S * sr).mean(axis=1)
+        y, zi = signal.sosfilt(sos, x, zi=zi)
+        n = len(y) // sr
+        if n:
+            per_s = y[:n * sr].reshape(n, sr)
+            lo += list(per_s.min(axis=1))
+            hi += list(per_s.max(axis=1))
+    return np.array([lo, hi], dtype=np.float32)
+
+
+def _ltsa_png(ltsa: np.ndarray, path: Path, wave: np.ndarray | None = None) -> None:
     """The hour's long-term spectrum, 0-24 kHz by time in minutes, each band in dB above its own
     median over the hour (0-20 dB): steady noise goes dark and anything transient stands out,
-    whatever its band (on absolute dB the loud low bands set the scale and hide the call band)."""
+    whatever its band (on absolute dB the loud low bands set the scale and hide the call band).
+    ``wave`` (from ``_wave_envelope``): the waveform, drawn on top over the same minutes."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -156,20 +182,31 @@ def _ltsa_png(ltsa: np.ndarray, path: Path) -> None:
     ltsa = ltsa[: int(24_000 / LTSA_BAND_HZ)]
     top_khz = ltsa.shape[0] * LTSA_BAND_HZ / 1000
     extent = [0, ltsa.shape[1] / 60, 0, top_khz]
-    # Two panels with the same horizontal placement (x 0.035-0.995): backgrounds.html maps a click to time
-    # with exactly these fractions, so both panels act as the seek bar.
-    fig = plt.figure(figsize=(12, 5.2), dpi=100)
+    # Three panels with the same horizontal placement (x 0.035-0.995): backgrounds.html maps a click to time
+    # with exactly these fractions, so every panel acts as the seek bar.
+    fig = plt.figure(figsize=(12, 6.6), dpi=100)
+    # Top: the waveform after 1 kHz high-pass, one min/max bar per second (same x as the panels below).
+    axw = fig.add_axes([0.035, 0.81, 0.96, 0.15])
+    if wave is not None and wave.shape[1]:
+        t = (np.arange(wave.shape[1]) + 0.5) / 60
+        axw.fill_between(t, wave[0], wave[1], color="#2a3f4f", lw=0.3)
+        peak = float(np.max(np.abs(wave))) or 1.0
+        axw.set_ylim(-peak * 1.05, peak * 1.05)
+    axw.set_xlim(extent[0], extent[1])
+    axw.set_yticks([])
+    axw.set_xticklabels([])
+    axw.set_title("waveform, high-pass 1 kHz (min/max per second)", loc="left", fontsize=8, color="#444")
     # Top: absolute level on one fixed scale for every candidate, so the steady background itself (tonal lines,
     # hiss, switching blocks) is visible and nights can be compared. -120..-95 dB in this scan's units covers the
     # 2026 floor (~-118) to the call band's background (-110..-114); calls (~-90) saturate, which is fine here.
-    ax = fig.add_axes([0.035, 0.55, 0.96, 0.40])
+    ax = fig.add_axes([0.035, 0.44, 0.96, 0.32])
     ax.imshow(ltsa, origin="lower", aspect="auto", cmap="magma", vmin=-120, vmax=-95, extent=extent)
     ax.set_title("level (fixed scale, the same for every night)", loc="left", fontsize=8, color="#444")
     ax.set_xticklabels([])
     # Bottom: each band in dB above its own median over the hour: steady noise goes dark and anything transient
     # stands out, whatever its band (the view used to vet the 2021 nights, then 0-20 dB). The scale is 0-12 dB:
     # one-second cells average a short faint call down to a few dB, which 0-20 left nearly black.
-    ax2 = fig.add_axes([0.035, 0.07, 0.96, 0.40])
+    ax2 = fig.add_axes([0.035, 0.06, 0.96, 0.32])
     ax2.imshow(ltsa - np.median(ltsa, axis=1, keepdims=True), origin="lower", aspect="auto", cmap="magma", vmin=0,
                vmax=12, extent=extent)
     ax2.set_title("above each band's median (short events stand out)", loc="left", fontsize=8, color="#444")

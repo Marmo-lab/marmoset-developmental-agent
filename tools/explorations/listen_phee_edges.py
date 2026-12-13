@@ -38,6 +38,7 @@ import soundfile as sf  # noqa: E402
 from scipy import signal  # noqa: E402
 
 from marmoset_developmental_agent.preprocessing.filter_5khz import resample_audio  # noqa: E402
+from tools.analysis.audio_view import wave_above  # noqa: E402
 
 SR = 48_000
 PRE_S, POST_S = 0.4, 0.6
@@ -56,7 +57,8 @@ def one_to_one(x: Dict[str, object]) -> List[Tuple[int, Tuple[float, float], Tup
     return out
 
 
-def _spec(ax: plt.Axes, y: np.ndarray, t0: float, lo: float, hi: float, edges: Dict[str, Tuple[float, float]]) -> None:
+def _spec(ax: plt.Axes, y: np.ndarray, t0: float, lo: float, hi: float, edges: Dict[str, Tuple[float, float]]) -> plt.Axes:
+    """Spectrogram in ``ax`` with the waveform above it; returns the waveform axes (the panel's top, for a title)."""
     f, t, s = signal.spectrogram(y, SR, nperseg=1024, noverlap=1024 - 240)
     db = 10 * np.log10(s + 1e-20)
     ax.pcolormesh(t + t0, f / 1000, db, shading="auto", cmap="magma", vmin=db.max() - 70, vmax=db.max())
@@ -67,6 +69,13 @@ def _spec(ax: plt.Axes, y: np.ndarray, t0: float, lo: float, hi: float, edges: D
     ax.set_xlim(lo, hi)
     ax.set_ylim(0, 24)
     ax.set_ylabel("kHz")
+    i0, i1 = max(0, int((lo - t0) * SR)), int((hi - t0) * SR)
+    ax_w = wave_above(ax, y[i0:i1], SR, t0=t0 + i0 / SR, wave_label="")
+    for name, (a, b) in edges.items():
+        style = dict(color="cyan", lw=1.2) if name == "db" else dict(color="red", lw=1.2, ls="--")
+        ax_w.axvline(a, **style)
+        ax_w.axvline(b, **style)
+    return ax_w
 
 
 def build(run: Path, out: Path, n: int, seed: int) -> None:
@@ -94,12 +103,12 @@ def build(run: Path, out: Path, n: int, seed: int) -> None:
         ta, tb = sorted((pb, db_))
         tail = y[int((ta - lo) * SR):int((tb - lo) * SR)] * gain * 10 ** (TAIL_GAIN_DB / 20)
         sf.write(out / "audio" / f"{sid}_tail.wav", np.clip(tail, -1, 1), SR, subtype="PCM_16")
-        fig, axs = plt.subplots(1, 2, figsize=(11, 3.2), gridspec_kw={"width_ratios": [2, 1]})
+        fig, axs = plt.subplots(1, 2, figsize=(11, 4.4), gridspec_kw={"width_ratios": [2, 1]})
         edges = {"db": (pa, pb), "det": (da, db_)}
-        _spec(axs[0], y, lo, lo, hi, edges)
-        _spec(axs[1], y, lo, ta - 0.3, tb + 0.3, edges)
-        axs[0].set_title("whole call (cyan = database, red dashed = detector)", fontsize=9)
-        axs[1].set_title("the end, zoomed", fontsize=9)
+        top0 = _spec(axs[0], y, lo, lo, hi, edges)
+        top1 = _spec(axs[1], y, lo, ta - 0.3, tb + 0.3, edges)
+        top0.set_title("whole call (cyan = database, red dashed = detector)", fontsize=9)
+        top1.set_title("the end, zoomed", fontsize=9)
         for a in axs:
             a.set_xlabel("s in recording")
         fig.tight_layout()

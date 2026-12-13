@@ -72,6 +72,10 @@ import soundfile as sf  # noqa: E402
 from scipy import signal  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+if str(HERE.parent.parent) not in sys.path:      # run as a script without PYTHONPATH (locally)
+    sys.path.insert(0, str(HERE.parent.parent))
+from tools.analysis.audio_view import wave_above  # noqa: E402  (waveform above every spectrogram)
+
 NUMERIC = ("start_s", "duration_s", "snr_db", "confidence", "peak_freq_hz", "audio_offset_s", "audio_duration_s",
            "audio_lead_s")
 SHORT_S, LOW_CONF, LONG_S = 0.18, 0.6, 8.0  # merge_calls.quality
@@ -353,10 +357,11 @@ def _raw_png(file: str, start_s: float, dur_s: float, ch: str, fmax_khz: int) ->
     keep = f <= fmax_khz * 1000
     p = 20 * np.log10(np.abs(s[keep]) + 1e-12)
     p -= np.median(p, axis=1, keepdims=True)
-    fig = plt.figure(figsize=(13, 3.6), dpi=90)
-    ax = fig.add_axes(RAW_AXES)
+    fig = plt.figure(figsize=(13, 4.9), dpi=90)
+    ax = fig.add_axes(RAW_AXES)      # waveform + spectrogram together fill RAW_AXES; the x fractions are unchanged
     ax.imshow(p, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=35,
               extent=[0, len(x) / sr, 0, f[keep][-1] / 1000])
+    wave_above(ax, x, sr, size="35%")
     ax.set_ylabel("kHz", fontsize=7, color="#555")
     ax.tick_params(labelsize=7, colors="#555")
     buf = io.BytesIO()
@@ -374,13 +379,14 @@ def _review_png(item_id: str) -> bytes:
     f, t, s = signal.stft(x, sr, nperseg=512, noverlap=432)
     p = 20 * np.log10(np.abs(s) + 1e-12)
     p -= np.median(p, axis=1, keepdims=True)
-    fig = plt.figure(figsize=(7.5, 2.6), dpi=80)
+    fig = plt.figure(figsize=(7.5, 3.6), dpi=80)
     ax = fig.add_axes([0.05, 0.1, 0.94, 0.88])
     ax.imshow(p, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=30, extent=[0, len(x) / sr, 0, sr / 2000])
     kinds = list(dict.fromkeys(m[2] for m in marks))
     for a, b, kind, _ in marks:
         k = kinds.index(kind)
         ax.axvspan(a, b, ymin=0.97 - 0.045 * k, ymax=1.0 - 0.045 * k, color=REVIEW_COLORS.get(kind, "#e0a24a"))
+    wave_above(ax, x, sr, wave_label="")
     ax.set_yticks([0, 5, 10, 15, 20])
     ax.tick_params(labelsize=6, colors="#555")
     buf = io.BytesIO()
@@ -398,11 +404,12 @@ def _short_high_png(cand_id: str) -> bytes:
     f, t, s = signal.stft(x, sr, nperseg=512, noverlap=432)
     p = 20 * np.log10(np.abs(s) + 1e-12)
     p -= np.median(p, axis=1, keepdims=True)
-    fig = plt.figure(figsize=(5.2, 2.2), dpi=80)
+    fig = plt.figure(figsize=(5.2, 3.0), dpi=80)
     ax = fig.add_axes([0.06, 0.11, 0.93, 0.86])
     ax.imshow(p, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=30, extent=[0, len(x) / sr, 0, sr / 2000])
     a = float(r["clip_offset_s"])
     ax.axvspan(a, a + float(r["duration_s"]), ymin=0.96, ymax=1.0, color="#4fc1b8")
+    wave_above(ax, x, sr, wave_label="", spans=[(a, a + float(r["duration_s"]))])
     ax.set_yticks([0, 5, 10, 15, 20])
     ax.tick_params(labelsize=6, colors="#555")
     buf = io.BytesIO()
@@ -419,14 +426,17 @@ def _synth_png(rec_id: str, answers: bool) -> bytes:
     f, t, s = signal.stft(x, sr, nperseg=1024, noverlap=544)
     p = 20 * np.log10(np.abs(s) + 1e-12)
     p -= np.median(p, axis=1, keepdims=True)
-    fig = plt.figure(figsize=(14, 2.6), dpi=80)
+    fig = plt.figure(figsize=(14, 3.6), dpi=80)
     ax = fig.add_axes([0.03, 0.12, 0.965, 0.8])
     ax.imshow(p, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=30, extent=[0, len(x) / sr, 0, sr / 2000])
+    spans = []
     if answers:
         for k, e in enumerate(st.events[rec_id]):
             a, b = float(e["onset_s"]), float(e["offset_s"])
+            spans.append((a, b))
             ax.axvspan(a, b, ymin=0.95, ymax=1.0, color="#4fc1b8")
             ax.text((a + b) / 2, 22.6 - 1.4 * (k % 2), e["call_type"], color="#e8fffd", fontsize=6.5, ha="center", va="top")
+    wave_above(ax, x, sr, spans=spans)
     ax.set_yticks([0, 5, 10, 15, 20])
     ax.set_xticks(range(0, 61, 5))
     ax.tick_params(labelsize=7, colors="#555")
@@ -478,11 +488,15 @@ def _spectrogram_png(lib_id: int, call_id: str, version: str) -> bytes:
     f, t, s = signal.stft(x, sr, nperseg=1024, noverlap=784)
     p = 20 * np.log10(np.abs(s) + 1e-12) - ref
     c = lib.by_id[call_id]
-    fig = plt.figure(figsize=(4.4, 2.0), dpi=80)
+    fig = plt.figure(figsize=(4.4, 2.8), dpi=80)
     ax = fig.add_axes([0.07, 0.12, 0.92, 0.85])
     ax.imshow(p, origin="lower", aspect="auto", cmap="magma", vmin=-60, vmax=0, extent=[0, len(x) / sr, 0, sr / 2000])
     for edge in (c["audio_lead_s"], c["audio_lead_s"] + c["duration_s"]):
         ax.axvline(edge, color="#4fc1b8", lw=0.9)
+    # One scale for both versions (the original's peak), so cleaning shows as a thinner waveform, not a rescaled one.
+    ax_w = wave_above(ax, x, sr, wave_label="", wave_ylim=float(np.max(np.abs(orig - np.mean(orig)))) or None)
+    for edge in (c["audio_lead_s"], c["audio_lead_s"] + c["duration_s"]):
+        ax_w.axvline(edge, color="#4fc1b8", lw=0.9)
     ax.set_yticks([0, 8, 16, 24])
     ax.tick_params(labelsize=6, colors="#555")
     buf = io.BytesIO()
@@ -498,12 +512,15 @@ def _donor_png(donor_id: str) -> bytes:
     r = DONORS[0].by_id[donor_id]
     f, t, s = signal.stft(x, sr, nperseg=1024, noverlap=784)
     p = 20 * np.log10(np.abs(s) + 1e-12)
-    fig = plt.figure(figsize=(5.2, 2.0), dpi=80)
+    fig = plt.figure(figsize=(5.2, 2.8), dpi=80)
     ax = fig.add_axes([0.06, 0.12, 0.93, 0.85])
     ax.imshow(p - p.max(), origin="lower", aspect="auto", cmap="magma", vmin=-70, vmax=0,
               extent=[0, len(x) / sr, 0, sr / 2000])
     for edge in (r["onset_s"], r["offset_s"]):
         ax.axvline(edge, color="#4fc1b8", lw=1.1)
+    ax_w = wave_above(ax, x, sr, wave_label="")
+    for edge in (r["onset_s"], r["offset_s"]):
+        ax_w.axvline(edge, color="#4fc1b8", lw=1.1)
     ax.set_yticks([0, 5, 10, 15, 20])
     ax.tick_params(labelsize=6, colors="#555")
     buf = io.BytesIO()
